@@ -1,13 +1,16 @@
 import copy
 import html
+import io
 import json
 import math
 import os
+import re
 import tempfile
 from datetime import datetime
 
-import pandas as pd
 import streamlit as st
+from openpyxl import load_workbook
+from openpyxl.utils import get_column_letter
 
 try:
     import solver
@@ -17,7 +20,6 @@ except ImportError:  # the app still works on the legacy engine
 from scheduler import (
     ALLOWED_LUNCH_MINUTES,
     CUSTOM_LUNCH_RANGE,
-    assessor_fill,
     set_lunch_together,
     ALLOWED_SLOT_MINUTES,
     OVERRUN_GRACE_MINUTES,
@@ -191,104 +193,102 @@ def tog(label, key, cfg, field, help=None):
 
 
 # -----------------------
-# VISUAL DAY PLAN
+# EXCEL PREVIEW
+# The preview is drawn from the finished workbook itself, not from the
+# schedule data, so what is on screen is what the Excel contains.
 # -----------------------
-def plan_rows(inputs, result, view):
-    """One {slot: (css class, colour, label, tooltip)} dict per person."""
-    rows = []
-    if view == "participants":
-        for participant in range(1, inputs["candidates"] + 1):
-            cells = {}
-            for slot, value in result["schedule"][participant].items():
-                if not value or value == "Integration":  # integration is assessor-only
-                    continue
-                if value in ("Lunch", "Context Setting"):
-                    label = "Lunch" if value == "Lunch" else "Context"
-                    cells[slot] = (label.lower(), "", label, value)
-                    continue
-                tool, _, phase = value.rpartition(" ")
-                assessor = result["schedule_assessors"][participant].get(slot)
-                if phase == "Score":
-                    cells[slot] = ("score", "", "", f"{tool}: scoring, A{assessor + 1}")
-                elif phase == "Exec":
-                    colour = assessor_fill(assessor).fgColor.rgb[-6:]
-                    cells[slot] = ("exec", colour, f"{tool} · A{assessor + 1}",
-                                   f"{tool}: execution with A{assessor + 1}")
-                else:
-                    cells[slot] = ("prep", "", tool, f"{tool}: instructions and preparation")
-            rows.append((f"P{participant}", cells))
-        return rows
-
-    integration = {slot for slots in result["schedule"].values()
-                   for slot, value in slots.items() if value == "Integration"}
-    for assessor in range(inputs["assessors"]):
-        colour = assessor_fill(assessor).fgColor.rgb[-6:]
-        cells = {slot: ("integration", "", "Integration", "Integration") for slot in integration}
-        for slot, value in result["assessor_busy"][assessor].items():
-            if value == "Lunch":
-                cells[slot] = ("lunch", "", "Lunch", "Lunch")
-        for participant, slots in result["schedule_assessors"].items():
-            for slot, owner in slots.items():
-                if owner != assessor:
-                    continue
-                tool, _, phase = result["schedule"][participant][slot].rpartition(" ")
-                if phase == "Exec":
-                    cells[slot] = ("exec", colour, f"P{participant} · {tool}",
-                                   f"P{participant}, {tool}: execution")
-                else:
-                    cells[slot] = ("score", "", "", f"P{participant}, {tool}: scoring")
-        rows.append((f"A{assessor + 1}", cells))
-    return rows
+def build_workbook_bytes(inputs, result):
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx") as tmp:
+        path = tmp.name
+    try:
+        create_excel(inputs, result, path)
+        with open(path, "rb") as handle:
+            return handle.read()
+    finally:
+        os.remove(path)
 
 
-def day_plan(inputs, result, view):
-    """The schedule as a horizontal timeline, one row per person."""
-    per_day = inputs["slots_per_day"]
-    slot_minutes = int(st.session_state.cfg["slot_minutes"])
-    rows = plan_rows(inputs, result, view)
-    parts = []
+def cell_colour(colour, fallback=""):
+    rgb = getattr(colour, "rgb", None)
+    return f"#{rgb[-6:]}" if isinstance(rgb, str) else fallback
 
-    for day in range(result.get("total_days", 1)):
-        first = day * per_day
-        used = [slot - first for _, cells in rows for slot in cells if first <= slot < first + per_day]
-        if not used:
-            continue
-        length = max(used) + 1
-        if result.get("total_days", 1) > 1:
-            parts.append(f'<p class="plan-day">Day {day + 1}</p>')
 
-        ticks = []
-        begin = inputs["start_minute"]
-        for minute in range(-(-begin // 60) * 60, begin + length * slot_minutes + 1, 60):
-            left = (minute - begin) / (length * slot_minutes) * 100
-            ticks.append(f'<i style="left:{left:.3f}%"><em>{clock(minute)}</em></i>')
-        grid = "".join(ticks)
+def sheet_html(ws, zoom):
+    """One worksheet as an HTML table: same cells, merges, fills, sizes, borders."""
+    max_row, max_column = ws.max_row, ws.max_column
+    widths = []
+    for column in range(1, max_column + 1):
+        dimension = ws.column_dimensions.get(get_column_letter(column))
+        widths.append(round((dimension.width if dimension and dimension.width else 8.43) * 7 + 5))
+    heights = [round((ws.row_dimensions[row].height or 15) * 4 / 3) for row in range(1, max_row + 1)]
 
-        body = []
-        for name, cells in rows:
-            blocks, slot = [], 0
-            while slot < length:
-                cell = cells.get(first + slot)
-                end = slot + 1
-                while end < length and cells.get(first + end) == cell:
-                    end += 1
-                if cell:
-                    kind, colour, label, tip = cell
-                    span = f"{clock(begin + slot * slot_minutes)}–{clock(begin + end * slot_minutes)}"
-                    fill = f"background:#{colour};" if colour else ""
-                    blocks.append(
-                        f'<div class="b {kind}" title="{html.escape(tip)} ({span})" style="{fill}'
-                        f'left:{slot / length * 100:.3f}%;width:{(end - slot) / length * 100:.3f}%">'
-                        f"{html.escape(label)}</div>")
-                slot = end
-            body.append(f'<div class="plan-row"><b>{name}</b><div class="track">{"".join(blocks)}</div></div>')
+    spans, covered = {}, set()
+    for area in ws.merged_cells.ranges:
+        spans[(area.min_row, area.min_col)] = (area.max_row, area.max_col)
+        covered.update((row, column) for row in range(area.min_row, area.max_row + 1)
+                       for column in range(area.min_col, area.max_col + 1))
+    covered -= set(spans)
 
-        parts.append(f'<div class="plan-row axis"><b></b><div class="track">{grid}</div></div>' + "".join(body))
+    def edge(row, column, side):
+        """Colour of one border of a cell, or None."""
+        if not (1 <= row <= max_row and 1 <= column <= max_column):
+            return None
+        line = getattr(ws.cell(row, column).border, side)
+        return cell_colour(line.color, "#000000") if line is not None and line.style else None
 
-    key = "" if view == "assessors" else '<span><u class="prep"></u>Instructions and preparation</span>'
-    legend = (f'<div class="legend">{key}<span><u class="exec"></u>Execution, coloured by assessor</span>'
-              '<span><u class="score"></u>Scoring</span><span><u class="lunch"></u>Lunch</span></div>')
-    return f'<div class="plan"><div class="plan-inner">{"".join(parts)}</div></div>{legend}'
+    frozen = int(re.sub(r"\D", "", ws.freeze_panes)) - 1 if ws.freeze_panes else 0
+    body, top = [], 0
+    for row in range(1, max_row + 1):
+        cells = []
+        for column in range(1, max_column + 1):
+            if (row, column) in covered:
+                continue
+            cell = ws.cell(row, column)
+            last_row, last_column = spans.get((row, column), (row, column))
+            style = []
+            if cell.fill.fill_type == "solid":
+                style.append(f"background:{cell_colour(cell.fill.fgColor, '#ffffff')}")
+            borders = {
+                "right": edge(last_row, last_column, "right") or edge(row, last_column + 1, "left"),
+                "bottom": edge(last_row, last_column, "bottom") or edge(last_row + 1, column, "top"),
+                "left": edge(row, column, "left") if column == 1 else None,
+                "top": edge(row, column, "top") if row == 1 else None,
+            }
+            style += [f"border-{side}:1px solid {colour}" for side, colour in borders.items() if colour]
+            if row <= frozen:
+                style.append(f"position:sticky;top:{top}px;z-index:2")
+
+            text = "" if cell.value is None else str(cell.value)
+            if text:
+                font = cell.font
+                style.append(f"font-size:{(font.sz or 11) * 4 / 3:.1f}px")
+                if font.b:
+                    style.append("font-weight:700")
+                colour = cell_colour(font.color)
+                if colour:
+                    style.append(f"color:{colour}")
+                style.append(f"text-align:{cell.alignment.horizontal or 'left'}")
+                style.append(f"vertical-align:{ {'center': 'middle', 'top': 'top'}.get(cell.alignment.vertical, 'bottom')}")
+                if not cell.alignment.wrap_text:
+                    style.append("white-space:nowrap")
+            span = ""
+            if last_row > row:
+                span += f' rowspan="{last_row - row + 1}"'
+            if last_column > column:
+                span += f' colspan="{last_column - column + 1}"'
+            if cell.alignment.indent:
+                style.append(f"padding-left:{4 + 9 * int(cell.alignment.indent)}px")
+            # Excel clips text to the row height rather than growing the row.
+            room = sum(heights[row - 1:last_row]) - 2
+            content = (f'<div style="max-height:{room}px;overflow:hidden">{html.escape(text)}</div>'
+                       if text else "")
+            cells.append(f'<td{span} style="{";".join(style)}">{content}</td>')
+        body.append(f'<tr style="height:{heights[row - 1]}px">{"".join(cells)}</tr>')
+        top += heights[row - 1]
+
+    columns = "".join(f'<col style="width:{width}px">' for width in widths)
+    return (f'<div class="sheet"><table style="width:{sum(widths)}px;zoom:{zoom / 100}">'
+            f'<colgroup>{columns}</colgroup><tbody>{"".join(body)}</tbody></table></div>')
 
 
 # -----------------------
@@ -304,7 +304,7 @@ st.markdown(
 
 .stApp { background:var(--canvas); }
 .stApp, .stApp p, .stApp label, .stApp input, .stApp button, .stApp h1, .stApp h2, .stApp h3,
-.stApp [data-baseweb="select"], .facts, .plan, .legend, .dayline { font-family:'Montserrat', 'Segoe UI', sans-serif; }
+.stApp [data-baseweb="select"], .facts, .dayline { font-family:'Montserrat', 'Segoe UI', sans-serif; }
 .block-container { padding-top:2.6rem; max-width:1240px; }
 h1, h2, h3 { color:var(--ink); }
 [data-testid="stCaptionContainer"] { opacity:1; }
@@ -358,24 +358,12 @@ h1, h2, h3 { color:var(--ink); }
 .facts span { display:block; color:var(--muted); font-size:.82rem; }
 .facts b { color:var(--ink); font-weight:600; overflow-wrap:anywhere; }
 
-.plan { background:#fff; border:1px solid var(--line); border-radius:12px; padding:14px 18px; overflow-x:auto; }
-.plan-inner { min-width:860px; padding-right:22px; }
-.plan-row { display:flex; align-items:center; height:36px; }
-.plan-row > b { width:44px; flex:none; font-size:.84rem; color:var(--navy); }
-.track { position:relative; flex:1; height:28px; background:#f7f8fa; border-radius:4px; }
-.axis { height:26px; } .axis .track { background:none; }
-.axis i { position:absolute; bottom:2px; }
-.axis em { position:absolute; bottom:0; transform:translateX(-50%); font-style:normal; font-size:.76rem;
-    color:var(--muted); font-variant-numeric:tabular-nums; }
-.b { position:absolute; top:0; height:28px; line-height:28px; padding:0 6px; font-size:.75rem; font-weight:500;
-    color:#16232f; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; border-radius:3px;
-    box-shadow:inset 0 0 0 1px #fff; box-sizing:border-box; }
-.context { background:#d5dde5; } .prep { background:#e6edf4; } .score { background:#aeb8c2; }
-.lunch { background:#fff; box-shadow:inset 0 0 0 1px #aeb8c2; } .integration { background:#12304a; color:#fff; }
-.plan-day { font-weight:600; margin:10px 0 0; }
-.legend { display:flex; flex-wrap:wrap; gap:8px 22px; padding:10px 2px; font-size:.82rem; color:var(--muted); }
-.legend u { display:inline-block; width:14px; height:14px; border-radius:3px; margin-right:7px; vertical-align:-2px; }
-.legend .exec { background:linear-gradient(90deg,#FFE070 50%,#9DC3E6 50%); }
+.st-key-preview_sheet [role="radiogroup"], .st-key-preview_sheet [data-testid="stButtonGroup"] > div { flex-wrap:wrap; }
+.sheet { background:#fff; border:1px solid #c5ced8; border-radius:4px; overflow:auto; max-height:760px; }
+.stApp .sheet table { border-collapse:separate; border-spacing:0; table-layout:fixed; margin:0; border:0; }
+.stApp .sheet tr { background:#fff; border:0; }
+.stApp .sheet td { box-sizing:border-box; padding:0 4px; border:0; overflow:hidden; line-height:1.25; color:#000;
+    background:#fff; font-family:'Montserrat', 'Segoe UI', sans-serif; }
 @media (max-width:760px) { .facts { grid-template-columns:1fr; } }
 </style>
 """,
@@ -894,28 +882,22 @@ elif step == "3 · Review":
             s2.metric("Groups start within", f"{spread} min")
             s3.metric("Assessments end", finish)
 
-            include_day = result.get("total_days", 1) > 1
-            rows = []
-            for slot in range(result["max_slot"]):
-                local = slot % per_day
-                day = slot // per_day
-                minute = best_inputs["start_minute"] + local * slot_minutes
-                label = clock(minute)
-                if include_day:
-                    label = f"Day {day + 1} {label}"
-                row = {"Time": label}
-                for c in range(1, candidates + 1):
-                    row[f"P{c}"] = result["schedule"][c].get(slot, "")
-                rows.append(row)
-            by_participant, by_assessor, as_table = st.tabs(["Participants", "Assessors", "Table"])
-            with by_participant:
-                st.markdown(day_plan(best_inputs, result, "participants"), unsafe_allow_html=True)
-            with by_assessor:
-                st.markdown(day_plan(best_inputs, result, "assessors"), unsafe_allow_html=True)
-            with as_table:
-                st.dataframe(pd.DataFrame(rows), use_container_width=True, height=460)
-            st.caption("Use 'Another option' to see a different arrangement, then "
-                       "generate the Excel when one looks right.")
+            # Built once per option, then reused while sheets are browsed.
+            built = st.session_state.get("preview_book")
+            if built is None or built[0] is not result:
+                built = (result, build_workbook_bytes(best_inputs, result))
+                st.session_state["preview_book"] = built
+            book = load_workbook(io.BytesIO(built[1]), data_only=True)
+
+            pick, scale = st.columns([4, 1])
+            sheet = pick.segmented_control(
+                "Sheet", book.sheetnames, default="Assessor Schedule", key="preview_sheet",
+            ) or "Assessor Schedule"
+            zoom = scale.selectbox("Zoom", (50, 60, 75, 90, 100), index=2, key="preview_zoom",
+                                   format_func=lambda value: f"{value}%")
+            st.markdown(sheet_html(book[sheet], zoom), unsafe_allow_html=True)
+            st.caption("This is the Excel exactly as it will download. Use 'Another option' for a "
+                       "different arrangement, or generate it when this one looks right.")
 
         with col3:
             if st.button("Generate Excel", use_container_width=True):
@@ -928,13 +910,13 @@ elif step == "3 · Review":
                     else:
                         best_inputs, result = find_fastest_schedule(inputs)
                     st.write("Writing sheets…")
-                    with tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx") as tmp:
-                        path = tmp.name
-                    create_excel(best_inputs, result, path)
+                    # The previewed workbook is the one downloaded.
+                    built = st.session_state.get("preview_book")
+                    if built is not None and built[0] is result:
+                        file_bytes = built[1]
+                    else:
+                        file_bytes = build_workbook_bytes(best_inputs, result)
                     status.update(label="Excel ready", state="complete", expanded=False)
-                with open(path, "rb") as handle:
-                    file_bytes = handle.read()
-                os.remove(path)
                 file_name = cfg.get("file_name") or "DC_Schedule"
                 spread = group_start_spread(result, best_inputs) * slot_minutes
                 st.success(
