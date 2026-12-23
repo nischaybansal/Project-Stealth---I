@@ -1163,7 +1163,12 @@ def quality_check_schedule(result, inputs):
             errors.append(f"Execution and scoring overlap at {format_time_range(inputs, slot, True)}.")
 
     for participant in range(1, inputs["candidates"] + 1):
-        expected = 1 if same_assessor_all_day(inputs) else min(2, inputs["assessors"])
+        # Two assessors is the rule, but a single exercise, or a manual mapping
+        # that hands every exercise to one side, can only ever involve one.
+        expected = len({
+            group_assessor_assignments({"members": [participant]}, tool, inputs)[participant]
+            for tool in inputs["tools"]
+        })
         actual = len(result["participant_assessors"][participant])
         if actual != expected:
             errors.append(f"{participant_code(participant)} has {actual} assessor(s), expected {expected}.")
