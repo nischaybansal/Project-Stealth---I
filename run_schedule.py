@@ -16,11 +16,13 @@ Nine participants at a 1:3 ratio (so three assessors), three tools:
 Each --tool is  NAME:instruction,preparation,execution,scoring  in minutes.
 
 Useful extras:
-    --ratio 2|3|4|5       participants per assessor (default 3)
+    --ratio 1|2|3|4|5     participants per assessor (default 3). At 1 every
+                          participant has their own assessor all day
+    --same-assessor       keep each participant with one assessor all day
     --assessors N         override the count the ratio implies
     --slot 5|10|15        time slot size (default 5)
     --lunch 12:00-13:30   window the lunch block is placed inside
-    --lunch-minutes 45    lunch length: 30, 45 or 60. Default 30
+    --lunch-minutes 45    lunch length, any from 5 to 180. Default 30
     --no-lunch            no lunch break at all
     --lunch-together 13:00  everyone breaks at exactly this time
     --context 30          context setting minutes
@@ -142,8 +144,10 @@ def main(argv=None):
         epilog=__doc__,
     )
     parser.add_argument("--participants", type=int, required=True)
-    parser.add_argument("--ratio", type=int, default=3, choices=(2, 3, 4, 5),
+    parser.add_argument("--ratio", type=int, default=3, choices=(1, 2, 3, 4, 5),
                         help="participants per assessor (1:N). Default 3.")
+    parser.add_argument("--same-assessor", action="store_true",
+                        help="each participant keeps one assessor all day (automatic at 1:1)")
     parser.add_argument("--assessors", type=int,
                         help="override the assessor count the ratio implies")
     parser.add_argument("--start", default="09:00")
@@ -152,7 +156,6 @@ def main(argv=None):
     parser.add_argument("--integration", type=int, default=0)
     parser.add_argument("--lunch", default="12:00-13:30")
     parser.add_argument("--lunch-minutes", type=int, default=30,
-                        choices=S.ALLOWED_LUNCH_MINUTES,
                         help="length of the lunch block. Default 30.")
     parser.add_argument("--no-lunch", action="store_true",
                         help="run the day straight through with no lunch break")
@@ -178,6 +181,8 @@ def main(argv=None):
 
     # The ratio decides how many assessors the day needs; --assessors overrides
     # it for the case where only a fixed number of people are actually free.
+    if args.ratio == 1 and args.assessors not in (None, args.participants):
+        raise ValueError("At 1:1 the assessor count always equals the participant count")
     assessors = args.assessors or max(1, math.ceil(args.participants / args.ratio))
 
     tools = [parse_tool(text, index) for index, text in enumerate(args.tool)]
@@ -232,6 +237,7 @@ def main(argv=None):
         "integration_minutes": args.integration,
         "secondary_tools": list(args.secondary),
         "assessor_ratio": args.ratio,
+        "same_assessor": args.same_assessor or args.ratio == 1,
         "force_legacy_search": args.legacy,
     }
 

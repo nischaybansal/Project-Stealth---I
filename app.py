@@ -1,4 +1,5 @@
 import copy
+import html
 import json
 import math
 import os
@@ -15,6 +16,8 @@ except ImportError:  # the app still works on the legacy engine
 
 from scheduler import (
     ALLOWED_LUNCH_MINUTES,
+    CUSTOM_LUNCH_RANGE,
+    assessor_fill,
     set_lunch_together,
     ALLOWED_SLOT_MINUTES,
     OVERRUN_GRACE_MINUTES,
@@ -31,10 +34,10 @@ from scheduler import (
 DEFAULT_SLOT_MINUTES = 5
 MAX_SCORING_MINUTES = 0  # the overrun buffer already covers scoring
 
-# How many participants one assessor is responsible for. 1:1 is deliberately
-# not offered: every participant is seen by a primary AND a secondary assessor,
-# so a true one-to-one caseload is not possible without dropping that rule.
-ASSESSOR_RATIOS = (2, 3, 4, 5)
+# How many participants one assessor is responsible for. From 1:2 upwards every
+# participant is seen by a primary AND a secondary assessor. 1:1 is its own mode:
+# each participant has a dedicated assessor who stays with them all day.
+ASSESSOR_RATIOS = (1, 2, 3, 4, 5)
 DEFAULT_ASSESSOR_RATIO = 3
 
 
@@ -72,6 +75,11 @@ def default_config():
         "lunch_minutes": 30,
         "lunch_together": False,
         "lunch_time": "13:00",
+        "lunch_custom": False,
+        "lunch_custom_minutes": 40,
+        "lunch_from": "13:00",
+        "lunch_to": "13:40",
+        "same_assessor": False,
         "lunch_start": "12:00",
         "lunch_end": "16:00",
         "integration_on": False,
@@ -175,57 +183,200 @@ def txt(label, key, cfg, field, help=None, placeholder=None):
     return value
 
 
-def tog(label, key, cfg, field):
+def tog(label, key, cfg, field, help=None):
     st.session_state.setdefault(key, bool(cfg[field]))
-    value = st.toggle(label, key=key)
+    value = st.toggle(label, key=key, help=help)
     cfg[field] = value
     return value
 
 
 # -----------------------
+# VISUAL DAY PLAN
+# -----------------------
+def plan_rows(inputs, result, view):
+    """One {slot: (css class, colour, label, tooltip)} dict per person."""
+    rows = []
+    if view == "participants":
+        for participant in range(1, inputs["candidates"] + 1):
+            cells = {}
+            for slot, value in result["schedule"][participant].items():
+                if not value or value == "Integration":  # integration is assessor-only
+                    continue
+                if value in ("Lunch", "Context Setting"):
+                    label = "Lunch" if value == "Lunch" else "Context"
+                    cells[slot] = (label.lower(), "", label, value)
+                    continue
+                tool, _, phase = value.rpartition(" ")
+                assessor = result["schedule_assessors"][participant].get(slot)
+                if phase == "Score":
+                    cells[slot] = ("score", "", "", f"{tool}: scoring, A{assessor + 1}")
+                elif phase == "Exec":
+                    colour = assessor_fill(assessor).fgColor.rgb[-6:]
+                    cells[slot] = ("exec", colour, f"{tool} · A{assessor + 1}",
+                                   f"{tool}: execution with A{assessor + 1}")
+                else:
+                    cells[slot] = ("prep", "", tool, f"{tool}: instructions and preparation")
+            rows.append((f"P{participant}", cells))
+        return rows
+
+    integration = {slot for slots in result["schedule"].values()
+                   for slot, value in slots.items() if value == "Integration"}
+    for assessor in range(inputs["assessors"]):
+        colour = assessor_fill(assessor).fgColor.rgb[-6:]
+        cells = {slot: ("integration", "", "Integration", "Integration") for slot in integration}
+        for slot, value in result["assessor_busy"][assessor].items():
+            if value == "Lunch":
+                cells[slot] = ("lunch", "", "Lunch", "Lunch")
+        for participant, slots in result["schedule_assessors"].items():
+            for slot, owner in slots.items():
+                if owner != assessor:
+                    continue
+                tool, _, phase = result["schedule"][participant][slot].rpartition(" ")
+                if phase == "Exec":
+                    cells[slot] = ("exec", colour, f"P{participant} · {tool}",
+                                   f"P{participant}, {tool}: execution")
+                else:
+                    cells[slot] = ("score", "", "", f"P{participant}, {tool}: scoring")
+        rows.append((f"A{assessor + 1}", cells))
+    return rows
+
+
+def day_plan(inputs, result, view):
+    """The schedule as a horizontal timeline, one row per person."""
+    per_day = inputs["slots_per_day"]
+    slot_minutes = int(st.session_state.cfg["slot_minutes"])
+    rows = plan_rows(inputs, result, view)
+    parts = []
+
+    for day in range(result.get("total_days", 1)):
+        first = day * per_day
+        used = [slot - first for _, cells in rows for slot in cells if first <= slot < first + per_day]
+        if not used:
+            continue
+        length = max(used) + 1
+        if result.get("total_days", 1) > 1:
+            parts.append(f'<p class="plan-day">Day {day + 1}</p>')
+
+        ticks = []
+        begin = inputs["start_minute"]
+        for minute in range(-(-begin // 60) * 60, begin + length * slot_minutes + 1, 60):
+            left = (minute - begin) / (length * slot_minutes) * 100
+            ticks.append(f'<i style="left:{left:.3f}%"><em>{clock(minute)}</em></i>')
+        grid = "".join(ticks)
+
+        body = []
+        for name, cells in rows:
+            blocks, slot = [], 0
+            while slot < length:
+                cell = cells.get(first + slot)
+                end = slot + 1
+                while end < length and cells.get(first + end) == cell:
+                    end += 1
+                if cell:
+                    kind, colour, label, tip = cell
+                    span = f"{clock(begin + slot * slot_minutes)}–{clock(begin + end * slot_minutes)}"
+                    fill = f"background:#{colour};" if colour else ""
+                    blocks.append(
+                        f'<div class="b {kind}" title="{html.escape(tip)} ({span})" style="{fill}'
+                        f'left:{slot / length * 100:.3f}%;width:{(end - slot) / length * 100:.3f}%">'
+                        f"{html.escape(label)}</div>")
+                slot = end
+            body.append(f'<div class="plan-row"><b>{name}</b><div class="track">{"".join(blocks)}</div></div>')
+
+        parts.append(f'<div class="plan-row axis"><b></b><div class="track">{grid}</div></div>' + "".join(body))
+
+    key = "" if view == "assessors" else '<span><u class="prep"></u>Instructions and preparation</span>'
+    legend = (f'<div class="legend">{key}<span><u class="exec"></u>Execution, coloured by assessor</span>'
+              '<span><u class="score"></u>Scoring</span><span><u class="lunch"></u>Lunch</span></div>')
+    return f'<div class="plan"><div class="plan-inner">{"".join(parts)}</div></div>{legend}'
+
+
+# -----------------------
 # PAGE CONFIG + THEME
 # -----------------------
-st.set_page_config(page_title="DC Scheduler", layout="wide", page_icon="🗓️")
+st.set_page_config(page_title="DC Scheduler", layout="wide", page_icon=":material/calendar_month:")
 
 st.markdown(
     """
 <style>
-:root { --accent:#0284c7; --accent2:#4f46e5; --ink:#0f172a; --muted:#5b6b7f; }
-.stApp { background:#f5f7fb; }
-.block-container { padding-top: 2rem; }
-h1, h2, h3 { color: var(--ink); letter-spacing:.2px; }
-.hero {
-    background: linear-gradient(120deg, #e0f2fe, #e8e7fd);
-    border: 1px solid #cfe0f5; border-radius:18px; padding:20px 24px; margin-bottom:18px;
+@import url('https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700&display=swap');
+:root { --navy:#12304a; --blue:#1f4e78; --ink:#16232f; --muted:#566473; --line:#dde2e8; --canvas:#f3f5f7; }
+
+.stApp { background:var(--canvas); }
+.stApp, .stApp p, .stApp label, .stApp input, .stApp button, .stApp h1, .stApp h2, .stApp h3,
+.stApp [data-baseweb="select"], .facts, .plan, .legend, .dayline { font-family:'Montserrat', 'Segoe UI', sans-serif; }
+.block-container { padding-top:2.6rem; max-width:1240px; }
+h1, h2, h3 { color:var(--ink); }
+[data-testid="stCaptionContainer"] { opacity:1; }
+[data-testid="stCaptionContainer"] p { color:var(--muted); opacity:1; }
+.stApp h3 { font-size:1.12rem; font-weight:600; padding:.1rem 0 .3rem; }
+
+.masthead { border-bottom:1px solid var(--line); padding-bottom:18px; margin-bottom:10px; }
+.masthead h1 { font-size:1.75rem; font-weight:700; padding:0; color:var(--navy); }
+.masthead p { margin:4px 0 0; color:var(--muted); }
+
+[data-testid="stSidebar"] { background:var(--navy); border-right:0; }
+[data-testid="stSidebar"] p, [data-testid="stSidebar"] label, [data-testid="stSidebar"] h3,
+[data-testid="stSidebar"] [data-testid="stIconMaterial"] { color:#e6edf4; }
+[data-testid="stSidebar"] [data-testid="stCaptionContainer"] p { color:#b3c3d2; }
+[data-testid="stSidebar"] hr { border-color:#2b4a66; }
+.st-key-nav [role="radiogroup"] { gap:4px; width:100%; align-items:stretch; }
+.st-key-nav, .st-key-nav div:not(label *) { width:100%; }
+.st-key-nav label { width:100%; padding:10px 14px; border-radius:8px; margin:0; }
+.st-key-nav label:hover { background:#1c4262; }
+.st-key-nav label:has(input:checked) { background:#fff; }
+.st-key-nav label:has(input:checked) p { color:var(--navy); font-weight:600; }
+
+[data-testid="stVerticalBlockBorderWrapper"]:has(> div > [data-testid="stVerticalBlock"]),
+.stApp [class*="st-key-card"] { background:#fff; border-color:var(--line); border-radius:12px; }
+.stApp [class*="st-key-card"] { padding:20px 24px; }
+
+.stButton button, .stDownloadButton button {
+    border-radius:8px; min-height:2.9rem; font-weight:600; border:1px solid #c5ced8;
+    background:#fff; color:var(--navy);
 }
-.hero h1 { margin:0; font-size:1.9rem; color:#0b3a5b; }
-.hero p { margin:6px 0 0; color:#41607a; }
-.section {
-    background:#ffffff; border:1px solid #e3e8ef;
-    border-radius:16px; padding:18px 20px; margin-bottom:16px;
-    box-shadow: 0 1px 2px rgba(16,24,40,.04);
+.stButton button:hover { border-color:var(--blue); color:var(--blue); }
+.stButton button[kind="primary"], .stDownloadButton button {
+    background:var(--blue); border-color:var(--blue); color:#fff;
 }
-.section h3 { margin-top:0; color:#12304a; }
-.stButton>button {
-    border-radius:12px; height:3em; font-weight:700; border:0;
-    background: linear-gradient(120deg, var(--accent), var(--accent2)); color:#ffffff;
+.stButton button[kind="primary"]:hover, .stDownloadButton button:hover {
+    background:var(--navy); border-color:var(--navy); color:#fff;
 }
-.stButton>button:hover { filter:brightness(1.06); color:#ffffff; }
-.stDownloadButton>button {
-    border-radius:12px; height:3em; font-weight:700;
-    background: linear-gradient(120deg,#059669,#047857); color:#ffffff; border:0;
-}
-.card {
-    padding:14px 16px; border-radius:14px; background:#ffffff;
-    border:1px solid #e3e8ef; margin-bottom:12px; color:#1f2937;
-    box-shadow: 0 1px 2px rgba(16,24,40,.04);
-}
-.timeline { display:flex; gap:10px; flex-wrap:wrap; margin-top:6px; }
-.chip {
-    background:#eef6ff; border:1px solid #bcd9f5; color:#12496f;
-    border-radius:999px; padding:6px 14px; font-size:.86rem;
-}
-.metric-card { padding:16px 18px; border-radius:14px; background:#fff; color:#0f172a; }
+.stButton button[kind="primary"] p, .stDownloadButton button p { color:#fff; }
+.stButton button:focus-visible, .stDownloadButton button:focus-visible { outline:3px solid #8fb6d9; outline-offset:2px; }
+[data-testid="stSidebar"] .stButton button { background:transparent; border-color:#5d7b96; }
+[data-testid="stSidebar"] .stButton button:hover { background:#1c4262; border-color:#fff; }
+
+[data-testid="stMetricValue"] { font-size:1.6rem; font-weight:600; color:var(--navy); font-variant-numeric:tabular-nums; }
+
+.dayline { display:flex; flex-wrap:wrap; gap:10px 36px; padding:4px 2px 10px; }
+.dayline span { color:var(--muted); font-size:.86rem; }
+.dayline b { display:block; color:var(--navy); font-size:1.1rem; font-weight:600; font-variant-numeric:tabular-nums; }
+
+.facts { display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:16px 28px; background:#fff;
+    border:1px solid var(--line); border-radius:12px; padding:20px 24px; margin-bottom:8px; }
+.facts span { display:block; color:var(--muted); font-size:.82rem; }
+.facts b { color:var(--ink); font-weight:600; overflow-wrap:anywhere; }
+
+.plan { background:#fff; border:1px solid var(--line); border-radius:12px; padding:14px 18px; overflow-x:auto; }
+.plan-inner { min-width:860px; padding-right:22px; }
+.plan-row { display:flex; align-items:center; height:36px; }
+.plan-row > b { width:44px; flex:none; font-size:.84rem; color:var(--navy); }
+.track { position:relative; flex:1; height:28px; background:#f7f8fa; border-radius:4px; }
+.axis { height:26px; } .axis .track { background:none; }
+.axis i { position:absolute; bottom:2px; }
+.axis em { position:absolute; bottom:0; transform:translateX(-50%); font-style:normal; font-size:.76rem;
+    color:var(--muted); font-variant-numeric:tabular-nums; }
+.b { position:absolute; top:0; height:28px; line-height:28px; padding:0 6px; font-size:.75rem; font-weight:500;
+    color:#16232f; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; border-radius:3px;
+    box-shadow:inset 0 0 0 1px #fff; box-sizing:border-box; }
+.context { background:#d5dde5; } .prep { background:#e6edf4; } .score { background:#aeb8c2; }
+.lunch { background:#fff; box-shadow:inset 0 0 0 1px #aeb8c2; } .integration { background:#12304a; color:#fff; }
+.plan-day { font-weight:600; margin:10px 0 0; }
+.legend { display:flex; flex-wrap:wrap; gap:8px 22px; padding:10px 2px; font-size:.82rem; color:var(--muted); }
+.legend u { display:inline-block; width:14px; height:14px; border-radius:3px; margin-right:7px; vertical-align:-2px; }
+.legend .exec { background:linear-gradient(90deg,#FFE070 50%,#9DC3E6 50%); }
+@media (max-width:760px) { .facts { grid-template-columns:1fr; } }
 </style>
 """,
     unsafe_allow_html=True,
@@ -248,7 +399,7 @@ if "_pending_project" in st.session_state:
     # the ratio back out of it so an old project opens as the DC it actually was.
     if "assessor_ratio" not in loaded and loaded.get("assessors"):
         implied = round(int(loaded["participants"]) / int(loaded["assessors"]))
-        merged["assessor_ratio"] = min(ASSESSOR_RATIOS, key=lambda r: abs(r - implied))
+        merged["assessor_ratio"] = min(ASSESSOR_RATIOS[1:], key=lambda r: abs(r - implied))
     merged.pop("assessors", None)
     st.session_state.cfg = merged
     clear_widget_state()
@@ -259,9 +410,8 @@ if "_goto" in st.session_state:
 cfg = st.session_state.cfg
 
 st.markdown(
-    '<div class="hero"><h1>🗓️ Development Center Scheduler</h1>'
-    '<p>Build assessor & participant day plans in three steps — Setup, Tools, Review. '
-    'Your entries are kept as you move between steps.</p></div>',
+    '<div class="masthead"><h1>Development Centre Scheduler</h1>'
+    '<p>Build assessor and participant day plans. Your entries are kept as you move between steps.</p></div>',
     unsafe_allow_html=True,
 )
 
@@ -271,12 +421,12 @@ st.markdown(
 step = st.sidebar.radio("Steps", STEPS, key="nav", label_visibility="collapsed")
 
 st.sidebar.markdown("---")
-st.sidebar.markdown("### 💾 Projects")
+st.sidebar.markdown("### Projects")
 st.sidebar.caption("Save a design once, reload it later, change only the numbers.")
 
 projects = load_projects()
 st.sidebar.text_input("Project name", key="project_name", placeholder="e.g. Project Name DC Date")
-if st.sidebar.button("💾 Save project", use_container_width=True):
+if st.sidebar.button("Save project", use_container_width=True):
     name = (st.session_state.get("project_name") or "").strip()
     if not name:
         st.sidebar.error("Enter a project name first.")
@@ -302,111 +452,131 @@ else:
 # STEP 1: SETUP
 # =======================================================
 if step == "1 · Setup":
-    st.markdown('<div class="section">', unsafe_allow_html=True)
-    st.markdown("### ⚙️ Basic configuration")
-    st.caption("No confidential or personal data is needed here.")
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        num("Participants", "participants", 1, 50, cfg, "participants")
+    with st.container(border=True, key="card_1"):
+        st.markdown("### Basic configuration")
+        st.caption("No confidential or personal data is needed here.")
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            num("Participants", "participants", 1, 50, cfg, "participants")
 
-        # The assessor count follows from the ratio rather than being typed in,
-        # so the two can never disagree.
-        st.session_state.setdefault("assessor_ratio", int(cfg["assessor_ratio"]))
-        cfg["assessor_ratio"] = st.selectbox(
-            "Assessor ratio",
-            ASSESSOR_RATIOS,
-            key="assessor_ratio",
-            format_func=lambda value: f"1 : {value}",
-            help="How many participants one assessor is responsible for. "
-                 "The number of assessors needed follows from this.",
-        )
-        needed = assessors_for(int(cfg["participants"]), int(cfg["assessor_ratio"]))
-        st.caption(f"**Assessors required: {needed}** "
-                   f"({cfg['participants']} participants at 1:{cfg['assessor_ratio']})")
-    with c2:
-        txt("Start time", "start_time", cfg, "start_time", help="When the DC day begins (HH:MM).")
-        txt("End time (before integration)", "end_time", cfg, "end_time",
-            help="When the ASSESSMENTS end. Integration, if on, runs AFTER this — End time is not "
-                 "the end of the day.")
-    with c3:
-        num("Context setting (mins)", "context_minutes", 0, 120, cfg, "context_minutes")
-        txt("Output file name", "file_name", cfg, "file_name")
-    st.markdown("</div>", unsafe_allow_html=True)
+            # The assessor count follows from the ratio rather than being typed in,
+            # so the two can never disagree.
+            st.session_state.setdefault("assessor_ratio", int(cfg["assessor_ratio"]))
+            cfg["assessor_ratio"] = st.selectbox(
+                "Assessor ratio",
+                ASSESSOR_RATIOS,
+                key="assessor_ratio",
+                format_func=lambda value: f"1 : {value}",
+                help="How many participants one assessor is responsible for. "
+                     "The number of assessors needed follows from this.",
+            )
+            needed = assessors_for(int(cfg["participants"]), int(cfg["assessor_ratio"]))
+            st.caption(f"**Assessors required: {needed}** "
+                       f"({cfg['participants']} participants at 1:{cfg['assessor_ratio']})")
+        with c2:
+            txt("Start time", "start_time", cfg, "start_time", help="When the DC day begins (HH:MM).")
+            txt("End time (before integration)", "end_time", cfg, "end_time",
+                help="When the ASSESSMENTS end. Integration, if on, runs AFTER this — End time is not "
+                     "the end of the day.")
+        with c3:
+            num("Context setting (mins)", "context_minutes", 0, 120, cfg, "context_minutes")
+            txt("Output file name", "file_name", cfg, "file_name")
 
-    st.markdown('<div class="section">', unsafe_allow_html=True)
-    st.markdown("### 🍴 Lunch")
-    lunch_on = tog("Break for lunch", "lunch_on", cfg, "lunch_on")
+        if int(cfg["assessor_ratio"]) == 1:
+            st.caption("At 1 : 1 each participant has their own assessor, who runs every "
+                       "exercise with them.")
+        else:
+            tog("Same assessor all day", "same_assessor", cfg, "same_assessor",
+                help="On: each participant stays with one assessor for every exercise. "
+                     "Off: each participant is seen by a primary and a secondary assessor.")
 
-    if lunch_on:
-        st.session_state.setdefault("lunch_minutes", int(cfg["lunch_minutes"]))
-        cfg["lunch_minutes"] = st.radio(
-            "Lunch length",
-            ALLOWED_LUNCH_MINUTES,
-            key="lunch_minutes",
+    with st.container(border=True, key="card_2"):
+        st.markdown("### Lunch")
+        lunch_on = tog("Break for lunch", "lunch_on", cfg, "lunch_on")
+
+        if lunch_on:
+            st.session_state.setdefault(
+                "lunch_length", "custom" if cfg["lunch_custom"] else int(cfg["lunch_minutes"]))
+            length = st.radio(
+                "Lunch length",
+                (*ALLOWED_LUNCH_MINUTES, "custom"),
+                key="lunch_length",
+                horizontal=True,
+                format_func=lambda value: "Type my own" if value == "custom" else f"{value} minutes",
+            )
+            custom = cfg["lunch_custom"] = length == "custom"
+            if not custom:
+                cfg["lunch_minutes"] = length
+            together = tog("Everyone breaks together", "lunch_together", cfg, "lunch_together")
+
+            if together:
+                st.caption("Every participant and assessor stops at the same moment, and the rest "
+                           "of the day is built around it. If a packed day no longer fits, move "
+                           "the time or let groups stagger.")
+                if custom:
+                    lc1, lc2 = st.columns(2)
+                    with lc1:
+                        txt("Lunch from", "lunch_from", cfg, "lunch_from", help="HH:MM")
+                    with lc2:
+                        txt("Lunch to", "lunch_to", cfg, "lunch_to", help="HH:MM")
+                else:
+                    txt("Lunch time", "lunch_time", cfg, "lunch_time")
+            else:
+                st.caption("One break is placed inside the window below. Groups may stagger, so "
+                           "one preps while the others eat.")
+                columns = st.columns(3 if custom else 2)
+                with columns[0]:
+                    txt("Window start", "lunch_start", cfg, "lunch_start")
+                with columns[1]:
+                    txt("Window end", "lunch_end", cfg, "lunch_end")
+                if custom:
+                    with columns[2]:
+                        num("Lunch length (mins)", "lunch_custom_minutes", *CUSTOM_LUNCH_RANGE,
+                            cfg, "lunch_custom_minutes", step=5)
+        else:
+            st.caption("No lunch break is scheduled — the day runs straight through and the Assessor "
+                       "Lunches sheet is left out of the workbook.")
+
+    with st.container(border=True, key="card_3"):
+        st.markdown("### Integration")
+        st.caption("An all-hands session that runs straight after the assessments — its minutes are added "
+                   "after End time, on the same day.")
+        ic1, ic2 = st.columns([1.3, 1])
+        with ic1:
+            tog("Add an integration session at the end", "integration_on", cfg, "integration_on")
+        with ic2:
+            num("Duration (mins)", "integration_minutes", 0, 240, cfg, "integration_minutes", step=5)
+
+    with st.container(border=True, key="card_4"):
+        st.markdown("### Time slot size")
+        st.caption("How finely the day is divided. 5 minutes gives the tightest schedule; 10 or 15 "
+                   "give rounder, easier-to-read times at the cost of a little padding, and solve faster.")
+        st.session_state.setdefault("slot_minutes", int(cfg["slot_minutes"]))
+        cfg["slot_minutes"] = st.radio(
+            "Slot size",
+            ALLOWED_SLOT_MINUTES,
+            key="slot_minutes",
             horizontal=True,
             format_func=lambda value: f"{value} minutes",
+            label_visibility="collapsed",
         )
-        together = tog("Everyone breaks together", "lunch_together", cfg, "lunch_together")
-
-        if together:
-            st.caption("Every participant and assessor stops at the same moment. The rest of the "
-                       "day is built around it, so a packed day may finish later — or refuse to "
-                       "fit at all, in which case move the time or let groups stagger.")
-            txt("Lunch time", "lunch_time", cfg, "lunch_time")
-        else:
-            st.caption(f"A single {cfg['lunch_minutes']}-minute break is placed inside the window "
-                       "below. Groups may stagger — one preps while the others eat.")
-            lc1, lc2 = st.columns(2)
-            with lc1:
-                txt("Window start", "lunch_start", cfg, "lunch_start")
-            with lc2:
-                txt("Window end", "lunch_end", cfg, "lunch_end")
-    else:
-        st.caption("No lunch break is scheduled — the day runs straight through and the Assessor "
-                   "Lunches sheet is left out of the workbook.")
-    st.markdown("</div>", unsafe_allow_html=True)
-
-    st.markdown('<div class="section">', unsafe_allow_html=True)
-    st.markdown("### 🤝 Integration")
-    st.caption("An all-hands session that runs straight after the assessments — its minutes are added "
-               "after End time, on the same day.")
-    ic1, ic2 = st.columns([1.3, 1])
-    with ic1:
-        tog("Add an integration session at the end", "integration_on", cfg, "integration_on")
-    with ic2:
-        num("Duration (mins)", "integration_minutes", 0, 240, cfg, "integration_minutes", step=5)
-    st.markdown("</div>", unsafe_allow_html=True)
-
-    st.markdown('<div class="section">', unsafe_allow_html=True)
-    st.markdown("### ⏱️ Time slot size")
-    st.caption("How finely the day is divided. 5 minutes gives the tightest schedule; 10 or 15 "
-               "give rounder, easier-to-read times at the cost of a little padding, and solve faster.")
-    st.session_state.setdefault("slot_minutes", int(cfg["slot_minutes"]))
-    cfg["slot_minutes"] = st.radio(
-        "Slot size",
-        ALLOWED_SLOT_MINUTES,
-        key="slot_minutes",
-        horizontal=True,
-        format_func=lambda value: f"{value} minutes",
-        label_visibility="collapsed",
-    )
-    st.markdown("</div>", unsafe_allow_html=True)
 
     # Live day timeline
     try:
         s = minute_of(parse_time(cfg["start_time"], "Start"))
         e = minute_of(parse_time(cfg["end_time"], "End"))
         integ = int(cfg["integration_minutes"]) if cfg["integration_on"] else 0
-        chips = [f"Day starts {clock(s)}", f"Assessments end {clock(e)}"]
-        chips += [f"Integration {clock(e)}–{clock(e + integ)}", f"Day ends {clock(e + integ)}"] if integ \
-            else [f"Day ends {clock(e)}"]
-        st.markdown('<div class="timeline">' + "".join(f'<span class="chip">{c}</span>' for c in chips)
-                    + "</div>", unsafe_allow_html=True)
+        marks = [("Day starts", clock(s)), ("Assessments end by", clock(e))]
+        if integ:
+            marks.append(("Integration, after assessments", f"{integ} min"))
+        st.markdown('<div class="dayline">' + "".join(
+            f"<span>{label}<b>{value}</b></span>" for label, value in marks) + "</div>",
+            unsafe_allow_html=True)
     except ValueError:
         pass
 
     st.write("")
-    if st.button("Save & continue to Tools →", use_container_width=True):
+    if st.button("Continue to Tools", type="primary", use_container_width=True):
         st.session_state["_goto"] = "2 · Tools"
         st.rerun()
 
@@ -414,12 +584,11 @@ if step == "1 · Setup":
 # STEP 2: TOOLS
 # =======================================================
 elif step == "2 · Tools":
-    st.markdown('<div class="section">', unsafe_allow_html=True)
-    st.markdown("### 🧩 Assessment tools")
-    st.caption("Define each tool's type and phase timings. Choosing a type pre-fills typical timings — "
-               "override any of them.")
-    new_count = num("Number of tools", "tool_count", 1, 10, cfg, "tool_count")
-    st.markdown("</div>", unsafe_allow_html=True)
+    with st.container(border=True, key="card_5"):
+        st.markdown("### Assessment tools")
+        st.caption("Define each tool's type and phase timings. Choosing a type pre-fills typical timings — "
+                   "override any of them.")
+        new_count = num("Number of tools", "tool_count", 1, 10, cfg, "tool_count")
 
     # Keep the tools list in sync with the count.
     tools = cfg["tools"]
@@ -431,59 +600,61 @@ elif step == "2 · Tools":
     tool_names = []
     for i in range(new_count):
         tool = tools[i]
-        st.markdown('<div class="card">', unsafe_allow_html=True)
-        st.markdown(f"**Tool {i + 1}**")
+        with st.container(border=True, key=f"card_tool_{i}"):
+            st.markdown(f"**Tool {i + 1}**")
 
-        type_key = f"t{i}_type"
-        st.session_state.setdefault(type_key, tool.get("type", "Standard"))
-        top = st.columns([1, 1.4])
-        new_type = top[0].selectbox("Type", TOOL_TYPES, key=type_key)
+            type_key = f"t{i}_type"
+            st.session_state.setdefault(type_key, tool.get("type", "Standard"))
+            top = st.columns([1, 1.4])
+            new_type = top[0].selectbox("Type", TOOL_TYPES, key=type_key)
 
-        # When the type changes, refresh phase timings to that type's defaults
-        # by resetting the phase widget keys BEFORE those widgets render.
-        if new_type != tool.get("type"):
-            d = TYPE_DEFAULTS.get(new_type, DEFAULT_TYPE_TIMES)
-            st.session_state[f"t{i}_instr"] = d[0]
-            st.session_state[f"t{i}_prep"] = d[1]
-            st.session_state[f"t{i}_exec"] = d[2]
-            st.session_state[f"t{i}_score"] = d[3]
-            tool["instruction"], tool["preparation"], tool["execution"], tool["scoring"] = d
-        tool["type"] = new_type
+            # When the type changes, refresh phase timings to that type's defaults
+            # by resetting the phase widget keys BEFORE those widgets render.
+            if new_type != tool.get("type"):
+                d = TYPE_DEFAULTS.get(new_type, DEFAULT_TYPE_TIMES)
+                st.session_state[f"t{i}_instr"] = d[0]
+                st.session_state[f"t{i}_prep"] = d[1]
+                st.session_state[f"t{i}_exec"] = d[2]
+                st.session_state[f"t{i}_score"] = d[3]
+                tool["instruction"], tool["preparation"], tool["execution"], tool["scoring"] = d
+            tool["type"] = new_type
 
-        st.session_state.setdefault(f"t{i}_name", tool.get("name", ""))
-        tool["name"] = top[1].text_input("Exercise name", key=f"t{i}_name", placeholder=new_type)
+            st.session_state.setdefault(f"t{i}_name", tool.get("name", ""))
+            tool["name"] = top[1].text_input("Exercise name", key=f"t{i}_name", placeholder=new_type)
 
-        c1, c2, c3, c4 = st.columns(4)
-        st.session_state.setdefault(f"t{i}_instr", int(tool["instruction"]))
-        st.session_state.setdefault(f"t{i}_prep", int(tool["preparation"]))
-        st.session_state.setdefault(f"t{i}_exec", int(tool["execution"]))
-        st.session_state.setdefault(f"t{i}_score", int(tool["scoring"]))
-        tool["instruction"] = c1.number_input("Instruction", 0, 180, key=f"t{i}_instr")
-        tool["preparation"] = c2.number_input("Preparation", 0, 240, key=f"t{i}_prep")
-        tool["execution"] = c3.number_input("Execution", 0, 240, key=f"t{i}_exec")
-        tool["scoring"] = c4.number_input("Scoring", 0, 120, key=f"t{i}_score")
-        st.markdown("</div>", unsafe_allow_html=True)
+            c1, c2, c3, c4 = st.columns(4)
+            st.session_state.setdefault(f"t{i}_instr", int(tool["instruction"]))
+            st.session_state.setdefault(f"t{i}_prep", int(tool["preparation"]))
+            st.session_state.setdefault(f"t{i}_exec", int(tool["execution"]))
+            st.session_state.setdefault(f"t{i}_score", int(tool["scoring"]))
+            tool["instruction"] = c1.number_input("Instruction", 0, 180, key=f"t{i}_instr")
+            tool["preparation"] = c2.number_input("Preparation", 0, 240, key=f"t{i}_prep")
+            tool["execution"] = c3.number_input("Execution", 0, 240, key=f"t{i}_exec")
+            tool["scoring"] = c4.number_input("Scoring", 0, 120, key=f"t{i}_score")
 
         tool_names.append(tool["name"] or new_type)
 
-    st.markdown('<div class="section">', unsafe_allow_html=True)
-    st.markdown("### 👤 Assessor mapping — optional")
-    st.caption("Leave empty for automatic mapping. To set it by hand, pick the tools the SECONDARY "
-               "assessor runs; everything else goes to the primary. The rule of thumb is that the "
-               "primary does more tools.")
-    valid = [n for n in st.session_state.get("secondary_tools", cfg.get("secondary_tools", []))
-             if n in tool_names]
-    st.session_state["secondary_tools"] = valid
-    cfg["secondary_tools"] = st.multiselect(
-        "Tools run by the secondary assessor", options=tool_names, key="secondary_tools"
-    )
-    st.markdown("</div>", unsafe_allow_html=True)
+    with st.container(border=True, key="card_7"):
+        st.markdown("### Assessor mapping")
+        if int(cfg["assessor_ratio"]) == 1 or cfg.get("same_assessor"):
+            st.caption("Each participant keeps the same assessor for every exercise, so there is "
+                       "nothing to map.")
+        else:
+            st.caption("Leave empty for automatic mapping. To set it by hand, pick the tools the SECONDARY "
+                       "assessor runs; everything else goes to the primary. The rule of thumb is that the "
+                       "primary does more tools.")
+            valid = [n for n in st.session_state.get("secondary_tools", cfg.get("secondary_tools", []))
+                     if n in tool_names]
+            st.session_state["secondary_tools"] = valid
+            cfg["secondary_tools"] = st.multiselect(
+                "Tools run by the secondary assessor", options=tool_names, key="secondary_tools"
+            )
 
     nav1, nav2 = st.columns(2)
-    if nav1.button("← Back to Setup", use_container_width=True):
+    if nav1.button("Back to Setup", use_container_width=True):
         st.session_state["_goto"] = "1 · Setup"
         st.rerun()
-    if nav2.button("Save & continue to Review →", use_container_width=True):
+    if nav2.button("Continue to Review", type="primary", use_container_width=True):
         st.session_state["_goto"] = "3 · Review"
         st.rerun()
 
@@ -491,7 +662,7 @@ elif step == "2 · Tools":
 # STEP 3: REVIEW
 # =======================================================
 elif step == "3 · Review":
-    st.markdown("### 📊 Review & generate")
+    st.markdown("### Review and generate")
 
     try:
         start_dt = parse_time(cfg["start_time"], "Start time")
@@ -501,17 +672,41 @@ elif step == "3 · Review":
             st.stop()
 
         lunch_on = bool(cfg.get("lunch_on", True))
-        lunch_minutes = int(cfg.get("lunch_minutes", 30))
+        lunch_custom = lunch_on and bool(cfg.get("lunch_custom", False))
         lunch_together = lunch_on and bool(cfg.get("lunch_together", False))
+        slot_minutes = int(cfg.get("slot_minutes", DEFAULT_SLOT_MINUTES))
+        lunch_minutes = int(cfg["lunch_custom_minutes"] if lunch_custom else cfg["lunch_minutes"])
 
         if lunch_together:
             # A shared lunch is a window exactly one lunch wide: there is only
             # one start the engines can choose, so everyone lands on it.
-            lunch_window_start = minute_of(parse_time(cfg["lunch_time"], "Lunch time"))
-            lunch_window_end = lunch_window_start + lunch_minutes
+            if lunch_custom:
+                lunch_window_start = minute_of(parse_time(cfg["lunch_from"], "Lunch from"))
+                lunch_window_end = minute_of(parse_time(cfg["lunch_to"], "Lunch to"))
+                lunch_minutes = lunch_window_end - lunch_window_start
+                if lunch_minutes <= 0:
+                    st.error("Lunch to must be later than Lunch from.")
+                    st.stop()
+            else:
+                lunch_window_start = minute_of(parse_time(cfg["lunch_time"], "Lunch time"))
+                lunch_window_end = lunch_window_start + lunch_minutes
+
+            # Rounded the same way the engine rounds it, so a lunch that starts
+            # the moment context setting ends is allowed.
+            earliest = minute_of(start_dt) + minutes_to_slots(
+                cfg["context_minutes"], slot_minutes) * slot_minutes
+            if lunch_window_start < earliest:
+                st.error(f"Lunch cannot start before {clock(earliest)}, when context setting ends.")
+                st.stop()
             if lunch_window_end > minute_of(end_dt):
-                st.error(f"A {lunch_minutes}-minute lunch at {cfg['lunch_time']} would run past "
-                         f"End time. Move it earlier or shorten it.")
+                st.error(f"A {lunch_minutes}-minute lunch at {clock(lunch_window_start)} would run "
+                         f"past End time. Move it earlier or shorten it.")
+                st.stop()
+            if ((lunch_window_start - minute_of(start_dt)) % slot_minutes
+                    or lunch_minutes % slot_minutes):
+                st.error(f"Lunch {clock(lunch_window_start)}–{clock(lunch_window_end)} does not line "
+                         f"up with {slot_minutes}-minute slots counted from {clock(minute_of(start_dt))}. "
+                         f"Adjust the times, or pick a smaller slot size in Setup.")
                 st.stop()
         else:
             lunch_window_start = minute_of(parse_time(cfg["lunch_start"], "Lunch window start"))
@@ -520,9 +715,12 @@ elif step == "3 · Review":
                 st.error(f"The lunch window must be at least {lunch_minutes} minutes wide to fit a "
                          f"{lunch_minutes}-minute lunch.")
                 st.stop()
+            if lunch_custom and lunch_minutes % slot_minutes:
+                st.error(f"A {lunch_minutes}-minute lunch does not divide into {slot_minutes}-minute "
+                         f"slots. Adjust the length, or pick a smaller slot size in Setup.")
+                st.stop()
 
         # Apply the chosen granularity before anything is converted to slots.
-        slot_minutes = int(cfg.get("slot_minutes", DEFAULT_SLOT_MINUTES))
         set_slot_minutes(slot_minutes)
         set_lunch_enabled(lunch_on)
         set_lunch_together(lunch_together)
@@ -554,7 +752,9 @@ elif step == "3 · Review":
         start_minute = minute_of(start_dt)
         end_minute = minute_of(end_dt)
         integration_minutes = int(cfg["integration_minutes"]) if cfg["integration_on"] else 0
-        secondary_tools = [t["name"] for t in tools if t["name"] in cfg.get("secondary_tools", [])]
+        same_assessor = ratio == 1 or bool(cfg.get("same_assessor", False))
+        secondary_tools = [] if same_assessor else [
+            t["name"] for t in tools if t["name"] in cfg.get("secondary_tools", [])]
 
         inputs = {
             "candidates": candidates, "assessors": assessors,
@@ -582,29 +782,42 @@ elif step == "3 · Review":
             "integration_minutes": integration_minutes,
             "secondary_tools": secondary_tools,
         }
+        if same_assessor:
+            inputs["same_assessor"] = True
+            inputs["assessor_ratio"] = ratio
 
         if not lunch_on:
             lunch_card = "Off"
         elif lunch_together:
-            lunch_card = f"{lunch_minutes} min, all together at {cfg['lunch_time']}"
+            lunch_card = f"{lunch_minutes} min, all together {clock(lunch_window_start)}–{clock(lunch_window_end)}"
         else:
             lunch_card = f'{lunch_minutes} min, {cfg["lunch_start"]}–{cfg["lunch_end"]}'
 
         permutation_count = estimate_permutations(candidates, assessors, tool_count)
-        mapping_note = "Manual — secondary: " + ", ".join(secondary_tools) if secondary_tools else "Automatic"
+        if same_assessor:
+            mapping_note = "Same assessor all day"
+        elif secondary_tools:
+            mapping_note = "Manual, secondary runs " + ", ".join(secondary_tools)
+        else:
+            mapping_note = "Automatic"
 
         m1, m2, m3 = st.columns(3)
         m1.metric("Combinations checked", f"{permutation_count:,}")
         m2.metric("Assessments end", clock(end_minute))
         m3.metric("Integration", f"{integration_minutes} min" if integration_minutes else "Off")
 
+        facts = [
+            ("Participants", candidates),
+            ("Assessors", f"{assessors} (1 : {ratio})"),
+            ("Mapping", mapping_note),
+            ("Lunch", lunch_card),
+            ("Exercises", ", ".join(t["name"] for t in tools)),
+            ("Slot size", f"{slot_minutes} min"),
+        ]
         st.markdown(
-            f'<div class="card">Lunch <b>{lunch_card}</b>'
-            f' &nbsp;•&nbsp; Mapping: <b>{mapping_note}</b>'
-            f' &nbsp;•&nbsp; Participants <b>{candidates}</b>,'
-            f' Assessors <b>{assessors}</b> (ratio 1:{ratio}),'
-            f' &nbsp;•&nbsp; Tools <b>{tool_count}</b> ({", ".join(t["name"] for t in tools)})'
-            f' &nbsp;•&nbsp; Slot size <b>{slot_minutes} min</b></div>',
+            '<div class="facts">' + "".join(
+                f"<div><span>{label}</span><b>{html.escape(str(value))}</b></div>"
+                for label, value in facts) + "</div>",
             unsafe_allow_html=True,
         )
 
@@ -615,6 +828,13 @@ elif step == "3 · Review":
         # can rule it out and return a genuinely different arrangement.
         st.session_state.setdefault("shown_schedules", [])
         st.session_state.setdefault("option_number", 0)
+
+        signature = json.dumps(inputs, default=str, sort_keys=True)
+        if st.session_state.get("preview_signature") != signature:
+            st.session_state["preview_signature"] = signature
+            st.session_state.pop("preview", None)
+            st.session_state["shown_schedules"] = []
+            st.session_state["option_number"] = 0
 
         def build_preview(alternative):
             """Solve and stash a schedule for display. Returns an error string."""
@@ -643,14 +863,14 @@ elif step == "3 · Review":
         col1, col2, col3 = st.columns(3)
 
         with col1:
-            if st.button("👁️ Preview schedule", use_container_width=True):
+            if st.button("Preview schedule", type="primary", use_container_width=True):
                 with st.status("Working out the best schedule…", expanded=False):
                     problem = build_preview(alternative=False)
                 if problem:
                     st.error(problem)
 
         with col2:
-            if st.button("🔀 Another option", use_container_width=True,
+            if st.button("Another option", use_container_width=True,
                          help="A different arrangement of the same day."):
                 with st.status("Looking for a different arrangement…", expanded=False):
                     problem = build_preview(alternative=True)
@@ -687,12 +907,18 @@ elif step == "3 · Review":
                 for c in range(1, candidates + 1):
                     row[f"P{c}"] = result["schedule"][c].get(slot, "")
                 rows.append(row)
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, height=460)
+            by_participant, by_assessor, as_table = st.tabs(["Participants", "Assessors", "Table"])
+            with by_participant:
+                st.markdown(day_plan(best_inputs, result, "participants"), unsafe_allow_html=True)
+            with by_assessor:
+                st.markdown(day_plan(best_inputs, result, "assessors"), unsafe_allow_html=True)
+            with as_table:
+                st.dataframe(pd.DataFrame(rows), use_container_width=True, height=460)
             st.caption("Use 'Another option' to see a different arrangement, then "
                        "generate the Excel when one looks right.")
 
         with col3:
-            if st.button("📥 Generate Excel", use_container_width=True):
+            if st.button("Generate Excel", use_container_width=True):
                 with st.status("Building the workbook…", expanded=True) as status:
                     # Export exactly the option on screen; only solve afresh if
                     # nothing has been previewed yet.
@@ -716,12 +942,12 @@ elif step == "3 · Review":
                     f"{spread} minutes of each other."
                 )
                 st.download_button(
-                    "⬇️ Download Excel", data=file_bytes, file_name=f"{file_name}.xlsx",
+                    "Download Excel", data=file_bytes, file_name=f"{file_name}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     use_container_width=True,
                 )
 
-        if st.button("← Back to Tools", use_container_width=True):
+        if st.button("Back to Tools", use_container_width=True):
             st.session_state["_goto"] = "2 · Tools"
             st.rerun()
 

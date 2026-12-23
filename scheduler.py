@@ -34,7 +34,8 @@ def set_slot_minutes(minutes):
     SLOT_MINUTES = minutes
     return SLOT_MINUTES
 LUNCH_MINUTES = 30
-ALLOWED_LUNCH_MINUTES = (30, 45, 60)
+ALLOWED_LUNCH_MINUTES = (30, 45, 60)  # the quick picks
+CUSTOM_LUNCH_RANGE = (5, 180)  # limits for a typed-in length
 
 # Whether the day has a lunch break at all. Switched off, no lunch block is
 # placed for groups or assessors and the Assessor Lunches sheet is omitted.
@@ -45,16 +46,19 @@ LUNCH_TOGETHER = False
 
 
 def set_lunch_minutes(minutes):
-    """Set the length of the lunch block (30, 45 or 60 minutes).
+    """Set the length of the lunch block, in minutes.
+
+    30, 45 and 60 are the quick picks; any whole number of minutes inside
+    CUSTOM_LUNCH_RANGE may be typed in instead.
 
     The block is contiguous and is placed inside the configured lunch window,
     so the window must be at least this wide.
     """
     global LUNCH_MINUTES
 
-    if minutes not in ALLOWED_LUNCH_MINUTES:
-        allowed = ", ".join(str(value) for value in ALLOWED_LUNCH_MINUTES)
-        raise ValueError(f"Lunch must be one of: {allowed} minutes.")
+    shortest, longest = CUSTOM_LUNCH_RANGE
+    if minutes != int(minutes) or not shortest <= minutes <= longest:
+        raise ValueError(f"Lunch must be between {shortest} and {longest} minutes.")
 
     LUNCH_MINUTES = minutes
     return LUNCH_MINUTES
@@ -483,7 +487,22 @@ def assigned_assessor_for_participant(participant, tool, assessor_count):
     return primary if tool["index"] % 2 == 0 else secondary
 
 
+def same_assessor_all_day(inputs):
+    """Whether each participant stays with one assessor for every tool.
+
+    Always true at 1:1, and optional at any other ratio. When it is off, the
+    primary/secondary mapping below applies exactly as it always has.
+    """
+    return bool(inputs.get("same_assessor"))
+
+
 def group_assessor_assignments(group, tool, inputs):
+    if same_assessor_all_day(inputs):
+        return {
+            participant: participant_assessor_pair(participant, inputs["assessors"])[0]
+            for participant in group["members"]
+        }
+
     # Manual override: if the user named the tools the SECONDARY assessor runs,
     # honour that (this tool -> secondary if listed, else primary). When no list
     # is provided, fall back to the existing automatic rotation untouched.
@@ -1144,7 +1163,7 @@ def quality_check_schedule(result, inputs):
             errors.append(f"Execution and scoring overlap at {format_time_range(inputs, slot, True)}.")
 
     for participant in range(1, inputs["candidates"] + 1):
-        expected = min(2, inputs["assessors"])
+        expected = 1 if same_assessor_all_day(inputs) else min(2, inputs["assessors"])
         actual = len(result["participant_assessors"][participant])
         if actual != expected:
             errors.append(f"{participant_code(participant)} has {actual} assessor(s), expected {expected}.")
